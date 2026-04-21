@@ -4,6 +4,7 @@
 # Состояние (создаётся автоматически)
 sticker_state.json
 price_history.json
+mrkt_price_history.json
 
 # Кэш картинок (скачивается автоматически)
 gift_cache/

@@ -1,21 +1,8 @@
 #!/usr/bin/env python3
-"""
-MRKT Sticker Pack — Auto-updating sticker packs / Автообновляемые стикерпаки.
+"""MRKT Sticker Pack — Auto-updating Telegram sticker packs.
 
-EN: Creates and maintains 3 Telegram sticker packs (50 stickers each = 150 total)
-    with real-time floor prices from the MRKT gift marketplace.
-    Data sources: giftstat API (prices, supply), Binance (TON/USD), changes.tg (images).
-    Update cycle: every 60 seconds.
-
-RU: Создаёт и поддерживает 3 Telegram-стикерпака (по 50 = 150 всего)
-    с актуальными ценами подарков с маркетплейса MRKT.
-    Источники: giftstat API (цены, supply), Binance (TON/USD), changes.tg (картинки).
-    Цикл обновления: каждые 60 секунд.
-
-Usage / Запуск:
-    pip install -r requirements.txt
-    # Create .env with TELEGRAM_BOT_TOKEN and OWNER_USER_ID
-    python sticker_pack.py
+Maintains 3 main packs (50 stickers each) with real-time floor prices
+from the MRKT Contest API, plus a 4th pack for unupgraded gift versions.
 """
 
 import io
@@ -32,6 +19,7 @@ from aiogram import Bot
 from aiogram.types import InputSticker, BufferedInputFile
 
 from sticker_image import generate_sticker
+from mrkt_parser import fetch_mrkt_prices
 
 # ─── Load .env ────────────────────────────────────────────────────
 def load_dotenv():
@@ -52,9 +40,15 @@ BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 OWNER_ID = int(os.environ.get("OWNER_USER_ID", "0"))
 UPDATE_INTERVAL = 60  # секунд
 MAX_STICKERS = 50
+NUM_MAIN_PACKS = 3
 
-GIFTSTAT_FLOOR_API = "https://api.giftstat.app/current/collections/floor"
-GIFTSTAT_COLLECTIONS_API = "https://api.giftstat.app/current/collections"
+UNUPGRADED_SLUGS = [
+    "trojanhorse", "mask", "coffin", "gravestone",
+    "durovsboots", "durovscoat", "ufcbox",
+    "khabibspapakha", "durovsfigurine", "airplane",
+]
+UNUPGRADED_SET = {s.lower() for s in UNUPGRADED_SLUGS}
+
 BINANCE_API = "https://api.binance.com/api/v3/ticker/price?symbol=TONUSDT"
 
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sticker_state.json")
@@ -358,55 +352,49 @@ async def fetch_ton_rate():
             return 7.2
 
 
-async def fetch_collections(market="mrkt"):
-    """Получает коллекции: floor prices + supply из двух endpoint'ов giftstat API."""
-    async with aiohttp.ClientSession() as s:
-        try:
-            # 1. Floor prices (с floor_price_prev1day для change)
-            url = f"{GIFTSTAT_FLOOR_API}?marketplace={market}&limit=200"
-            async with s.get(url, timeout=aiohttp.ClientTimeout(total=15)) as r:
-                data = await r.json()
-                cols = data.get("data", data) if isinstance(data, dict) else data
-                if not isinstance(cols, list):
-                    return []
+async def fetch_collections():
+    """Fetch MRKT prices and split into main + unupgraded lists.
 
-            # 2. Full collections (с supply)
-            supply_map = {}
-            try:
-                url2 = f"{GIFTSTAT_COLLECTIONS_API}?limit=500"
-                async with s.get(url2, timeout=aiohttp.ClientTimeout(total=15)) as r2:
-                    data2 = await r2.json()
-                    cols2 = data2.get("data", data2) if isinstance(data2, dict) else data2
-                    if isinstance(cols2, list):
-                        for c in cols2:
-                            # Slug может быть в разных полях
-                            slug = (c.get("collection_slug") or c.get("slug") or "").lower()
-                            supply = c.get("issued") or c.get("minted") or c.get("supply") or c.get("total_supply")
-                            if slug and supply:
-                                try:
-                                    supply_map[slug] = int(supply)
-                                except (ValueError, TypeError):
-                                    pass
-                        log.info(f"Supply data: {len(supply_map)} collections from /current/collections")
-            except Exception as e:
-                log.warning(f"Supply fetch error: {e}")
+    Returns (main_list, unupgraded_list):
+    - For slugs in UNUPGRADED_SET with 2+ price tiers: cheapest → unupgraded, most expensive → main.
+    - For slugs in UNUPGRADED_SET with only one tier: goes to unupgraded only.
+    - Other slugs: most expensive entry → main.
+    """
+    prices = await fetch_mrkt_prices()
+    if not prices:
+        return [], []
 
-            # 3. Обогащаем floor данные supply'ем
-            for col in cols:
-                slug = col.get("slug", "").lower()
-                if slug in supply_map:
-                    col["supply"] = supply_map[slug]
+    by_slug = {}
+    for p in prices:
+        by_slug.setdefault(p["slug"], []).append(p)
 
-            return sorted(cols, key=lambda c: -(c.get("floor_price", 0)))
+    main_list = []
+    unupgraded_list = []
 
-        except Exception as e:
-            log.warning(f"Collections error ({market}): {e}")
-    return []
+    for slug, entries in by_slug.items():
+        entries.sort(key=lambda e: e["floor_price"])
+        cheapest = entries[0]
+        most_expensive = entries[-1]
+
+        if slug in UNUPGRADED_SET:
+            has_two_tiers = (
+                len(entries) >= 2
+                and cheapest["floor_price"] != most_expensive["floor_price"]
+            )
+            if has_two_tiers:
+                unupgraded_list.append(cheapest)
+                main_list.append(most_expensive)
+            else:
+                unupgraded_list.append(cheapest)
+        else:
+            main_list.append(most_expensive)
+
+    main_list.sort(key=lambda c: -c["floor_price"])
+    unupgraded_list.sort(key=lambda c: -c["floor_price"])
+    return main_list, unupgraded_list
 
 
 # ─── Sticker pack management ─────────────────────────────────────
-
-NUM_PACKS = 3  # 3 пака по 50 стикеров = 150 коллекций
 
 
 async def sync_sticker_pack(bot: Bot, set_name, collections, ton_usd, state, pack_num=1):
@@ -541,21 +529,137 @@ async def _add_sticker(bot: Bot, set_name, col, ton_usd, pack_state):
         log.warning(f"    ✗ Failed to add {slug}: {e}")
 
 
+async def sync_unupgraded_pack(bot: Bot, set_name, collections, ton_usd, state):
+    """Sync the 4th pack with unupgraded gift versions and remove stale stickers."""
+    pack_state = state.setdefault(set_name, {})
+    pack_title = f"{state.get('_pack_title', 'MRKT')} — Unupgraded"
+
+    try:
+        existing = await bot.get_sticker_set(name=set_name)
+    except Exception:
+        existing = None
+
+    if not existing:
+        if not collections:
+            return
+        first = collections[0]
+        slug = first.get("slug", "unknown")
+        gift_img = match_gift_image(slug)
+        webp = generate_sticker(first, ton_usd, fmt="WEBP", gift_img=gift_img)
+        try:
+            sticker = InputSticker(
+                sticker=BufferedInputFile(webp, filename=f"{slug}.webp"),
+                emoji_list=[get_emoji(slug)],
+                format="static",
+            )
+            await bot.create_new_sticker_set(
+                user_id=OWNER_ID,
+                name=set_name,
+                title=pack_title,
+                stickers=[sticker],
+            )
+            log.info(f"  ✓ Unupgraded pack created: https://t.me/addstickers/{set_name}")
+            sset = await bot.get_sticker_set(name=set_name)
+            pack_state[slug.lower()] = sset.stickers[0].file_id
+            for col in collections[1:MAX_STICKERS]:
+                await asyncio.sleep(0.5)
+                await _add_sticker(bot, set_name, col, ton_usd, pack_state)
+        except Exception as e:
+            log.error(f"  Failed to create unupgraded pack: {e}")
+            state[set_name] = pack_state
+            save_state(state)
+            return
+    else:
+        existing_file_ids = {s.file_id for s in existing.stickers}
+        for col in collections[:MAX_STICKERS]:
+            slug = col.get("slug", "")
+            if not slug:
+                continue
+            slug_lower = slug.lower()
+            gift_img = match_gift_image(slug)
+            webp = generate_sticker(col, ton_usd, fmt="WEBP", gift_img=gift_img)
+            old_fid = pack_state.get(slug_lower)
+
+            if old_fid and old_fid in existing_file_ids:
+                try:
+                    new_sticker = InputSticker(
+                        sticker=BufferedInputFile(webp, filename=f"{slug}.webp"),
+                        emoji_list=[get_emoji(slug)],
+                        format="static",
+                    )
+                    await bot.replace_sticker_in_set(
+                        user_id=OWNER_ID,
+                        name=set_name,
+                        old_sticker=old_fid,
+                        sticker=new_sticker,
+                    )
+                    sset = await bot.get_sticker_set(name=set_name)
+                    _refresh_file_ids(pack_state, sset)
+                except Exception as e:
+                    log.warning(f"    Replace failed for {slug}: {e}")
+            else:
+                await _add_sticker(bot, set_name, col, ton_usd, pack_state)
+            await asyncio.sleep(0.35)
+
+    # Stale cleanup: remove stickers that are no longer in the current list
+    current_slugs = {c.get("slug", "").lower() for c in collections[:MAX_STICKERS]}
+    stale = [s for s in list(pack_state.keys()) if s not in current_slugs]
+    for s in stale:
+        pack_state.pop(s, None)
+
+    if stale:
+        try:
+            sset = await bot.get_sticker_set(name=set_name)
+            keep_ids = set(pack_state.values())
+            for sticker in sset.stickers:
+                if sticker.file_id not in keep_ids:
+                    try:
+                        await bot.delete_sticker_from_set(sticker=sticker.file_id)
+                        await asyncio.sleep(0.3)
+                    except Exception as e:
+                        log.warning(f"    Stale delete failed: {e}")
+            log.info(f"  Cleaned {len(stale)} stale sticker(s) from unupgraded pack")
+        except Exception as e:
+            log.warning(f"    Stale cleanup fetch failed: {e}")
+
+    state[set_name] = pack_state
+    save_state(state)
+
+
 # ─── Main loop ───────────────────────────────────────────────────
 
 def prompt_pack_settings(username):
-    """Спрашивает у пользователя название и описание паков перед запуском."""
+    """Ask user for pack names/title, or read from env vars in non-interactive mode."""
     suffix = f"_by_{username}"
+    default_name = "giftprices"
+    default_title = "@mrkt - best place to trade gifts with 0%"
+
+    env_name = os.environ.get("PACK_NAME", "").strip()
+    env_title = os.environ.get("PACK_TITLE", "").strip()
+    non_interactive = os.environ.get("NON_INTERACTIVE", "").strip()
+
+    def build_names(name):
+        names = []
+        for i in range(NUM_MAIN_PACKS):
+            if i == 0:
+                names.append(f"{name}{suffix}")
+            else:
+                names.append(f"{name}_{i+1}{suffix}")
+        return names
+
+    if env_name or non_interactive:
+        user_name = env_name or default_name
+        user_title = env_title or default_title
+        pack_names = build_names(user_name)
+        unupgraded_pack_name = f"unupgradedmrkt{suffix}"
+        log.info(f"Non-interactive mode: packs={pack_names}, unupgraded={unupgraded_pack_name}")
+        return pack_names, user_title, unupgraded_pack_name
 
     print("\n╔══════════════════════════════════════════════════╗")
     print("║       MRKT Sticker Pack — Setup                  ║")
     print("╚══════════════════════════════════════════════════╝")
 
-    default_name = "giftprices"
-    default_title = "@mrkt - best place to trade gifts with 0%"
-
     while True:
-        # Имя пака (кастомное)
         print(f"\n  Pack name / Имя пака в ссылке t.me/addstickers/...")
         print(f"  (Telegram adds {suffix} automatically)")
         print(f"  For 3 packs: <name>{suffix}, <name>_2{suffix}, <name>_3{suffix}")
@@ -564,27 +668,20 @@ def prompt_pack_settings(username):
         if not user_name:
             user_name = default_name
 
-        # Название (title) пака
         print(f"\n  Pack title / Название пака в Telegram")
-        print(f"  (# number added automatically / номер добавляется автоматически)")
         print(f"  Default: {default_title}")
         user_title = input(f"\n  Enter title / Введите название [{default_title}]: ").strip()
         if not user_title:
             user_title = default_title
 
-        # Генерируем имена паков
-        pack_names = []
-        for i in range(NUM_PACKS):
-            if i == 0:
-                pack_names.append(f"{user_name}{suffix}")
-            else:
-                pack_names.append(f"{user_name}_{i+1}{suffix}")
+        pack_names = build_names(user_name)
+        unupgraded_pack_name = f"unupgradedmrkt{suffix}"
 
-        # Подтверждение
         print(f"\n  ┌─────────────────────────────────────────────┐")
         print(f"  │  Title: {user_title}")
         for i, pn in enumerate(pack_names):
             print(f"  │  Pack {i+1}: t.me/addstickers/{pn}")
+        print(f"  │  Unupgraded: t.me/addstickers/{unupgraded_pack_name}")
         print(f"  └─────────────────────────────────────────────┘")
 
         confirm = input("\n  Confirm? / Подтвердить? [Y/n]: ").strip().lower()
@@ -592,7 +689,7 @@ def prompt_pack_settings(username):
             break
         print("  Retrying... / Повтор...\n")
 
-    return pack_names, user_title
+    return pack_names, user_title, unupgraded_pack_name
 
 
 async def main():
@@ -600,15 +697,11 @@ async def main():
     me = await bot.get_me()
     log.info(f"Bot: @{me.username}")
 
-    # Сначала спрашиваем настройки (до загрузки, чтобы логи не мешали вводу)
-    pack_names, pack_title = prompt_pack_settings(me.username)
+    pack_names, pack_title, unupgraded_pack_name = prompt_pack_settings(me.username)
 
-    # Загружаем картинки подарков
     await load_gift_images(bot)
 
     state = load_state()
-
-    # Сохраняем title в state для использования при создании
     state["_pack_title"] = pack_title
 
     print(f"""
@@ -616,7 +709,7 @@ async def main():
 ║       MRKT Sticker Pack — Live Updater           ║
 ╠══════════════════════════════════════════════════╣
 ║  Bot: @{me.username:<42}║
-║  Packs: {NUM_PACKS} x {MAX_STICKERS} stickers                            ║
+║  Main packs: {NUM_MAIN_PACKS} x {MAX_STICKERS} stickers                       ║
 ║  Owner: {OWNER_ID:<41}║
 ║  Title: {pack_title:<41}║
 ║  Format: WebP 512x512 (static, auto-refresh)    ║
@@ -624,6 +717,7 @@ async def main():
 ╠══════════════════════════════════════════════════╣""")
     for i, pn in enumerate(pack_names):
         print(f"║  #{i+1}: t.me/addstickers/{pn}")
+    print(f"║  Unupgraded: t.me/addstickers/{unupgraded_pack_name}")
     print(f"╚══════════════════════════════════════════════════╝\n")
 
     cycle = 0
@@ -634,23 +728,37 @@ async def main():
 
         try:
             ton_usd = await fetch_ton_rate()
-            collections = await fetch_collections("mrkt")
+            main_collections, unupgraded_collections = await fetch_collections()
 
-            if not collections:
+            if not main_collections and not unupgraded_collections:
                 log.warning("No collections, skipping")
             else:
-                log.info(f"Fetched {len(collections)} collections, TON=${ton_usd:.2f}")
+                log.info(
+                    f"Fetched {len(main_collections)} main + "
+                    f"{len(unupgraded_collections)} unupgraded, TON=${ton_usd:.2f}"
+                )
 
-                # Разбиваем коллекции по пакам (по 50)
                 for i, pack_name in enumerate(pack_names):
-                    chunk = collections[i * MAX_STICKERS : (i + 1) * MAX_STICKERS]
+                    chunk = main_collections[i * MAX_STICKERS : (i + 1) * MAX_STICKERS]
                     if not chunk:
                         break
                     log.info(f"Pack #{i+1} ({pack_name}): {len(chunk)} collections")
                     await sync_sticker_pack(bot, pack_name, chunk, ton_usd, state, i + 1)
 
-                total = sum(len(state.get(pn, {})) for pn in pack_names)
-                log.info(f"✓ Total: {total} stickers across {NUM_PACKS} packs")
+                if unupgraded_collections:
+                    log.info(
+                        f"Unupgraded pack ({unupgraded_pack_name}): "
+                        f"{len(unupgraded_collections)} collections"
+                    )
+                    await sync_unupgraded_pack(
+                        bot, unupgraded_pack_name, unupgraded_collections, ton_usd, state
+                    )
+
+                total_main = sum(len(state.get(pn, {})) for pn in pack_names)
+                total_unup = len(state.get(unupgraded_pack_name, {}))
+                log.info(
+                    f"✓ Total: {total_main} main + {total_unup} unupgraded stickers"
+                )
 
         except Exception as e:
             log.error(f"Error: {e}", exc_info=True)
