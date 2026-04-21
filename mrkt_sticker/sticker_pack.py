@@ -25,7 +25,7 @@ from mrkt_parser import fetch_mrkt_prices
 def load_dotenv():
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
     if os.path.exists(path):
-        with open(path) as f:
+        with open(path, encoding="utf-8-sig", errors="replace") as f:
             for line in f:
                 line = line.strip()
                 if not line or line.startswith("#") or "=" not in line:
