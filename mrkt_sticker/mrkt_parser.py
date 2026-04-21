@@ -121,6 +121,9 @@ async def fetch_mrkt_prices(api_key: Optional[str] = None) -> list:
         slug = normalize_slug(name) or normalize_slug(title)
         if not slug:
             continue
+        if slug.isdigit():
+            # Skip collections whose name is only a numeric gift ID
+            continue
 
         floor_ton = floor_nano / NANO_TON
 
