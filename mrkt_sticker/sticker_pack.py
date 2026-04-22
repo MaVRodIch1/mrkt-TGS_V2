@@ -7,8 +7,10 @@ from the MRKT Contest API, plus a 4th pack for unupgraded gift versions.
 
 import io
 import os
+import re
 import sys
 import json
+import time
 import asyncio
 import logging
 from datetime import datetime
@@ -38,9 +40,12 @@ load_dotenv()
 # ─── Config ───────────────────────────────────────────────────────
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 OWNER_ID = int(os.environ.get("OWNER_USER_ID", "0"))
-UPDATE_INTERVAL = 60  # секунд
+UPDATE_INTERVAL = 300  # seconds between full cycles
+API_SLEEP = 1.5  # seconds between Telegram sticker API calls
 MAX_STICKERS = 50
 NUM_MAIN_PACKS = 3
+PRICE_PRECISION = 4  # decimal places for price comparison
+CHANGE_PRECISION = 1  # decimal places for 24h change comparison
 
 UNUPGRADED_SLUGS = [
     "trojanhorse", "mask", "coffin", "gravestone",
@@ -60,6 +65,55 @@ if not BOT_TOKEN:
     sys.exit("❌ TELEGRAM_BOT_TOKEN не задан! Добавьте в .env")
 if not OWNER_ID:
     sys.exit("❌ OWNER_USER_ID не задан! Узнайте свой ID у @userinfobot")
+
+# ─── Flood control ───────────────────────────────────────────────
+
+_flood_until = 0.0
+
+
+class FloodControlError(Exception):
+    def __init__(self, retry_after: int):
+        self.retry_after = retry_after
+
+
+def _check_flood():
+    remaining = _flood_until - time.time()
+    if remaining > 0:
+        raise FloodControlError(int(remaining))
+
+
+def _on_flood(e):
+    global _flood_until
+    m = re.search(r"[Rr]etry (?:in|after) (\d+)", str(e))
+    if m:
+        secs = int(m.group(1))
+        _flood_until = time.time() + secs + 60
+        log.error(f"FLOOD CONTROL: retry after {secs}s — all sticker ops paused")
+        raise FloodControlError(secs) from e
+
+
+def _is_flood(e):
+    s = str(e).lower()
+    return "flood control" in s or "too many requests" in s
+
+
+# ─── Price change detection ──────────────────────────────────────
+
+def _price_changed(state, set_name, slug, floor_price, change_24h):
+    rendered = state.get("_rendered", {}).get(set_name, {}).get(slug)
+    if not rendered:
+        return True
+    if round(floor_price, PRICE_PRECISION) != round(rendered.get("p", 0), PRICE_PRECISION):
+        return True
+    if round(change_24h, CHANGE_PRECISION) != round(rendered.get("c", 0), CHANGE_PRECISION):
+        return True
+    return False
+
+
+def _mark_rendered(state, set_name, slug, floor_price, change_24h):
+    rendered = state.setdefault("_rendered", {}).setdefault(set_name, {})
+    rendered[slug] = {"p": floor_price, "c": change_24h}
+
 
 EMOJI_MAP = {
     "plushpepe": "🐸", "durovscap": "🧢", "eternalrose": "🌹",
@@ -437,7 +491,7 @@ async def sync_sticker_pack(bot: Bot, set_name, collections, ton_usd, state, pac
             pack_state[slug.lower()] = sset.stickers[0].file_id
 
             for col in collections[1:MAX_STICKERS]:
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(API_SLEEP)
                 await _add_sticker(bot, set_name, col, ton_usd, pack_state)
 
         except Exception as e:
@@ -448,17 +502,26 @@ async def sync_sticker_pack(bot: Bot, set_name, collections, ton_usd, state, pac
         existing_file_ids = {s.file_id for s in existing.stickers}
 
         updated = 0
+        skipped = 0
         for col in collections[:MAX_STICKERS]:
+            _check_flood()
+
             slug = col.get("slug", "")
             if not slug:
                 continue
             slug_lower = slug.lower()
+            floor_price = col.get("floor_price", 0)
+            change_24h = col.get("change_24h", 0)
 
-            gift_img = match_gift_image(slug)
-            webp = generate_sticker(col, ton_usd, fmt="WEBP", gift_img=gift_img)
             old_fid = pack_state.get(slug_lower)
 
             if old_fid and old_fid in existing_file_ids:
+                if not _price_changed(state, set_name, slug_lower, floor_price, change_24h):
+                    skipped += 1
+                    continue
+
+                gift_img = match_gift_image(slug)
+                webp = generate_sticker(col, ton_usd, fmt="WEBP", gift_img=gift_img)
                 try:
                     new_sticker = InputSticker(
                         sticker=BufferedInputFile(webp, filename=f"{slug}.webp"),
@@ -472,27 +535,37 @@ async def sync_sticker_pack(bot: Bot, set_name, collections, ton_usd, state, pac
                         sticker=new_sticker,
                     )
                     updated += 1
+                    _mark_rendered(state, set_name, slug_lower, floor_price, change_24h)
 
                     sset = await bot.get_sticker_set(name=set_name)
                     _refresh_file_ids(pack_state, sset)
 
                 except Exception as e:
+                    if _is_flood(e):
+                        _on_flood(e)
                     log.warning(f"    Replace failed for {slug}: {e}")
                     try:
+                        await asyncio.sleep(API_SLEEP)
                         await bot.delete_sticker_from_set(sticker=old_fid)
                         del pack_state[slug_lower]
-                        await asyncio.sleep(0.3)
-                        await _add_sticker(bot, set_name, col, ton_usd, pack_state)
+                        await asyncio.sleep(API_SLEEP)
+                        await _add_sticker(bot, set_name, col, ton_usd, pack_state, webp=webp)
+                        _mark_rendered(state, set_name, slug_lower, floor_price, change_24h)
                         updated += 1
+                    except FloodControlError:
+                        raise
                     except Exception as e2:
+                        if _is_flood(e2):
+                            _on_flood(e2)
                         log.error(f"    Fallback also failed for {slug}: {e2}")
             else:
                 await _add_sticker(bot, set_name, col, ton_usd, pack_state)
+                _mark_rendered(state, set_name, slug_lower, floor_price, change_24h)
                 updated += 1
 
-            await asyncio.sleep(0.35)
+            await asyncio.sleep(API_SLEEP)
 
-        log.info(f"  Updated {updated} stickers")
+        log.info(f"  Updated {updated}, skipped {skipped} unchanged stickers")
 
     state[set_name] = pack_state
     save_state(state)
@@ -506,11 +579,13 @@ def _refresh_file_ids(pack_state, sset):
             pack_state[slugs[i]] = sticker.file_id
 
 
-async def _add_sticker(bot: Bot, set_name, col, ton_usd, pack_state):
+async def _add_sticker(bot: Bot, set_name, col, ton_usd, pack_state, webp=None):
     """Добавляет один стикер в пак."""
+    _check_flood()
     slug = col.get("slug", "")
-    gift_img = match_gift_image(slug)
-    webp = generate_sticker(col, ton_usd, fmt="WEBP", gift_img=gift_img)
+    if webp is None:
+        gift_img = match_gift_image(slug)
+        webp = generate_sticker(col, ton_usd, fmt="WEBP", gift_img=gift_img)
     try:
         sticker = InputSticker(
             sticker=BufferedInputFile(webp, filename=f"{slug}.webp"),
@@ -526,6 +601,8 @@ async def _add_sticker(bot: Bot, set_name, col, ton_usd, pack_state):
         pack_state[slug.lower()] = sset.stickers[-1].file_id
         log.info(f"    + {slug} = {col.get('floor_price', 0):.2f} TON")
     except Exception as e:
+        if _is_flood(e):
+            _on_flood(e)
         log.warning(f"    ✗ Failed to add {slug}: {e}")
 
 
@@ -562,7 +639,7 @@ async def sync_unupgraded_pack(bot: Bot, set_name, collections, ton_usd, state):
             sset = await bot.get_sticker_set(name=set_name)
             pack_state[slug.lower()] = sset.stickers[0].file_id
             for col in collections[1:MAX_STICKERS]:
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(API_SLEEP)
                 await _add_sticker(bot, set_name, col, ton_usd, pack_state)
         except Exception as e:
             log.error(f"  Failed to create unupgraded pack: {e}")
@@ -571,16 +648,26 @@ async def sync_unupgraded_pack(bot: Bot, set_name, collections, ton_usd, state):
             return
     else:
         existing_file_ids = {s.file_id for s in existing.stickers}
+        updated = 0
+        skipped = 0
         for col in collections[:MAX_STICKERS]:
+            _check_flood()
+
             slug = col.get("slug", "")
             if not slug:
                 continue
             slug_lower = slug.lower()
-            gift_img = match_gift_image(slug)
-            webp = generate_sticker(col, ton_usd, fmt="WEBP", gift_img=gift_img)
+            floor_price = col.get("floor_price", 0)
+            change_24h = col.get("change_24h", 0)
             old_fid = pack_state.get(slug_lower)
 
             if old_fid and old_fid in existing_file_ids:
+                if not _price_changed(state, set_name, slug_lower, floor_price, change_24h):
+                    skipped += 1
+                    continue
+
+                gift_img = match_gift_image(slug)
+                webp = generate_sticker(col, ton_usd, fmt="WEBP", gift_img=gift_img)
                 try:
                     new_sticker = InputSticker(
                         sticker=BufferedInputFile(webp, filename=f"{slug}.webp"),
@@ -593,13 +680,21 @@ async def sync_unupgraded_pack(bot: Bot, set_name, collections, ton_usd, state):
                         old_sticker=old_fid,
                         sticker=new_sticker,
                     )
+                    _mark_rendered(state, set_name, slug_lower, floor_price, change_24h)
+                    updated += 1
                     sset = await bot.get_sticker_set(name=set_name)
                     _refresh_file_ids(pack_state, sset)
                 except Exception as e:
+                    if _is_flood(e):
+                        _on_flood(e)
                     log.warning(f"    Replace failed for {slug}: {e}")
             else:
                 await _add_sticker(bot, set_name, col, ton_usd, pack_state)
-            await asyncio.sleep(0.35)
+                _mark_rendered(state, set_name, slug_lower, floor_price, change_24h)
+                updated += 1
+            await asyncio.sleep(API_SLEEP)
+
+        log.info(f"  Unupgraded: updated {updated}, skipped {skipped} unchanged")
 
     # Stale cleanup: remove stickers that are no longer in the current list
     current_slugs = {c.get("slug", "").lower() for c in collections[:MAX_STICKERS]}
@@ -615,8 +710,10 @@ async def sync_unupgraded_pack(bot: Bot, set_name, collections, ton_usd, state):
                 if sticker.file_id not in keep_ids:
                     try:
                         await bot.delete_sticker_from_set(sticker=sticker.file_id)
-                        await asyncio.sleep(0.3)
+                        await asyncio.sleep(API_SLEEP)
                     except Exception as e:
+                        if _is_flood(e):
+                            _on_flood(e)
                         log.warning(f"    Stale delete failed: {e}")
             log.info(f"  Cleaned {len(stale)} stale sticker(s) from unupgraded pack")
         except Exception as e:
@@ -713,7 +810,7 @@ async def main():
 ║  Owner: {OWNER_ID:<41}║
 ║  Title: {pack_title:<41}║
 ║  Format: WebP 512x512 (static, auto-refresh)    ║
-║  Interval: {UPDATE_INTERVAL}s                                    ║
+║  Interval: {UPDATE_INTERVAL}s (only changed prices)             ║
 ╠══════════════════════════════════════════════════╣""")
     for i, pn in enumerate(pack_names):
         print(f"║  #{i+1}: t.me/addstickers/{pn}")
@@ -759,6 +856,13 @@ async def main():
                 log.info(
                     f"✓ Total: {total_main} main + {total_unup} unupgraded stickers"
                 )
+
+        except FloodControlError as e:
+            wait = e.retry_after + 60
+            log.warning(f"Flood control hit — waiting {wait}s before next cycle")
+            save_state(state)
+            await asyncio.sleep(wait)
+            continue
 
         except Exception as e:
             log.error(f"Error: {e}", exc_info=True)
